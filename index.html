@@ -11536,7 +11536,7 @@ async function pushDisable(){
 // CALENDAR — .ics download + private subscription link
 // ═══════════════════════════════════════════════
 const _cal = { open:false, token:null, armed:false, err:null };
-const ICS_TYPE = { WOFF:'Weekly off', DMA:'Duty may be assigned', NA:'Not available', SBY:'Standby', TRG:'Training', GRD:'Ground duty', SICK:'Sick', LEAVE:'Leave', LAYOVER:'Layover' };
+const ICS_TYPE = { RES:'Reserve', WOFF:'Weekly off', DMA:'Duty may be assigned', NA:'Not available', SBY:'Standby', TRG:'Training', GRD:'Ground duty', SICK:'Sick', LEAVE:'Leave', LAYOVER:'Layover' };
 function icsEsc(s){ return String(s).replace(/\\/g,'\\\\').replace(/;/g,'\;').replace(/,/g,'\\,').replace(/\r?\n/g,'\\n'); }
 function icsFold(line){
   const enc = new TextEncoder(); if(enc.encode(line).length <= 75) return line;
@@ -11553,13 +11553,18 @@ function icsDutyEvent(d){
   const type = (d.duty_type || '').toUpperCase();
   const route = d.origin && d.destination ? `${d.origin}–${d.destination}` : '';
   const isFlight = !!d.flight_number || type.startsWith('OP');
-  const label = isFlight ? `✈ ${[d.flight_number, route].filter(Boolean).join(' ') || 'Flight'}` : (ICS_TYPE[type] || (type.includes('LAYOVER') ? 'Layover' : d.duty_type || 'Duty'));
+  const label = isFlight ? `✈ ${[d.flight_number, d.route || route].filter(Boolean).join(' ') || 'Flight'}` : (ICS_TYPE[type] || (type.includes('LAYOVER') ? 'Layover' : d.duty_type || 'Duty'));
   const cancelled = d.status === 'cancelled';
   const st = icsStamp(d.last_changed_at ? Date.parse(d.last_changed_at) : Date.now());
   const L = ['BEGIN:VEVENT', `UID:${d.id}@crewlogbook.app`, `DTSTAMP:${st}`, `LAST-MODIFIED:${st}`];
   const sl = icsHM(d.std_local), su = icsHM(d.std_utc), al = icsHM(d.sta_local), au = icsHM(d.sta_utc);
   let timed = false;
-  if(sl !== null && (isFlight || !ICS_TYPE[type])){
+  const ds = icsHM(d.duty_start), de = icsHM(d.duty_end);
+  if(ds !== null && de !== null){                    // calendar-grid roster: the event is the report → release window
+    timed = true;
+    const start = dayMs + ds*60000, end = dayMs + (de + 1440*(+d.end_day_offset || 0))*60000;
+    L.push(`DTSTART:${icsStamp(start).replace('Z','')}`, `DTEND:${icsStamp(end > start ? end : start + 3600000).replace('Z','')}`);
+  } else if(sl !== null && (isFlight || !ICS_TYPE[type])){
     timed = true;
     if(su !== null){
       const off = ((sl - su + 1440 + 720) % 1440) - 720, start = dayMs + sl*60000 - off*60000;
@@ -14969,6 +14974,7 @@ function dutyTypeLabel(type){
   if(t.includes('LAYOVER'))       return { text:'Layover 🏨', cls:'rct-layover' };
   if(t==='NA')                    return { text:'Not Available', cls:'rct-na' };
   if(t==='SBY')                   return { text:'Standby 📲', cls:'rct-dma' };
+  if(t==='RES')                   return { text:'Reserve', cls:'rct-dma' };
   if(t==='TRG')                   return { text:'Training 📚', cls:'rct-dma' };
   if(t==='GRD')                   return { text:'Ground Duty 🏢', cls:'rct-dma' };
   if(t==='SICK')                  return { text:'Sick', cls:'rct-na' };
@@ -14997,6 +15003,14 @@ function minsToHHMM(mins){
   return `${h}:${String(m).padStart(2,'0')}`;
 }
 
+// Report / release line for calendar-grid duties (local times)
+function rosterWindowHTML(d){
+  if(!d.duty_start) return '';
+  const plus = d.end_day_offset ? ` <small>+${d.end_day_offset}</small>` : '';
+  return `<div class="roster-block-row"><div class="roster-block-item">Report <span>${escHtml(d.duty_start)}</span></div>
+      <div class="roster-block-item">Release <span>${escHtml(d.duty_end || '–')}${plus}</span></div>
+      ${d.layover_station ? `<div class="roster-block-item">Layover <span>${escHtml(d.layover_station)}</span></div>` : ''}</div>`;
+}
 function rosterDutyCardHTML(d, today, desk){
   const isToday  = d.duty_date === today;
   const isOP     = d.duty_type && d.duty_type.toUpperCase().startsWith('OP');
@@ -15029,15 +15043,17 @@ function rosterDutyCardHTML(d, today, desk){
       <div class="roster-card-row">
         <span class="roster-card-date">${dateDisp}</span>
         <span class="roster-card-type ${dtl.cls}">${dtl.text}</span>
+        ${d.duty_code && /^SBY\d$/.test(d.duty_code) ? `<span class="roster-card-flight" style="font-size:.74rem">${escHtml(d.duty_code)}${d.aircraft_type ? ' · ' + escHtml(d.aircraft_type) : ''}</span>` : ''}
         ${(d.status === 'removed' || d.status === 'cancelled') ? statusBadgeHTML(d.status) : ''}
         ${isToday ? '<span class="roster-today-pulse" style="margin-left:4px"></span>' : ''}
       </div>
+      ${rosterWindowHTML(d)}
       ${rosterCardFooterHTML(d, false, desk)}
     </div>`;
   }
 
   // OP card
-  const route    = [d.origin, d.destination].filter(Boolean).join(' → ') || '–';
+  const route    = d.route ? d.route.split('-').join(' → ') : ([d.origin, d.destination].filter(Boolean).join(' → ') || '–');
   const estBlock = d.block_scheduled_mins ? minsToHHMM(d.block_scheduled_mins) : '–';
   const actBlock = d.block_actual_mins    ? minsToHHMM(d.block_actual_mins)    : null;
   const showComplete = (d.status === 'rostered' || d.status === 'delayed') && d.duty_date <= today;
@@ -15050,10 +15066,10 @@ function rosterDutyCardHTML(d, today, desk){
       <span class="roster-card-route">${escHtml(route)}</span>
       ${statusBadgeHTML(d.status)}
     </div>
-    <div class="roster-block-row">
+    ${d.duty_start ? rosterWindowHTML(d) + `<div class="roster-block-row"><div class="roster-block-item">${d.aircraft_type ? escHtml(d.aircraft_type) + ' · ' : ''}${d.route ? d.route.split('-').length - 1 : 1} sector${d.route && d.route.split('-').length > 2 ? 's' : ''}${d.std_local ? ' · est. departure <span>' + escHtml(d.std_local) + '</span>' : ''}</div>` : `<div class="roster-block-row">
       <div class="roster-block-item">STD <span>${escHtml(d.std_local||d.std_utc||'–')}</span></div>
       <div class="roster-block-item">STA <span>${escHtml((d.sta_local||d.sta_utc||'–').replace(/\/\d+$/,''))}</span></div>
-      <div class="roster-block-item">Est. Block <span>${estBlock}</span></div>
+      <div class="roster-block-item">Est. Block <span>${estBlock}</span></div>`}
       ${actBlock ? `<div class="roster-block-item">Actual Block <span style="color:#86efac">${actBlock}</span></div>` : ''}
       ${d.divert_airport ? `<div class="roster-block-item">Diverted → <span style="color:#fde68a">${escHtml(d.divert_airport)}</span></div>` : ''}
     </div>
@@ -15196,6 +15212,8 @@ async function rosterPagesText(file){
   for(let p = 1; p <= pdfDoc.numPages; p++){
     const page = await pdfDoc.getPage(p);
     const tc   = await page.getTextContent({ normalizeWhitespace: true });
+    const grid = rosterGridPageText(tc.items);        // calendar-grid rosters need item positions
+    if(grid){ pages.push(grid); continue; }
     const rows = new Map();
     for(const item of tc.items){
       if(!item.str) continue;
@@ -15208,6 +15226,43 @@ async function rosterPagesText(file){
     pages.push(sorted.map(([,words]) => words.join(' ')).join('\n'));
   }
   return pages;
+}
+
+// ── Calendar-grid roster (second format) ───────────────────────────────────
+// One cell per day under a "Tue 01-Dec" label; weekday headers fix the columns. Returns canonical text:
+//   ROSTER-GRID/1 / TITLE / PERIOD / HEAD / one "CELL <label> | line / line" per day, or null if not a grid.
+function rosterGridPageText(rawItems){
+  const items = rawItems.filter(i => i.str && i.str.trim()).map(i => ({
+    s: i.str.trim(), x: i.transform[4], y: Math.round(i.transform[5]), cx: i.transform[4] + (i.width||0)/2 }));
+  const WD = /^(MON|TUE|WED|THU|FRI|SAT|SUN)$/i, LBL = /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+(\d{1,2})-([A-Za-z]{3})$/;
+  const heads = items.filter(i => WD.test(i.s));
+  if(heads.length < 7) return null;
+  const hy = heads[0].y, cols = heads.filter(h => Math.abs(h.y - hy) <= 3).sort((a,b) => a.cx - b.cx);
+  if(cols.length !== 7) return null;
+  const labels = items.filter(i => LBL.test(i.s));
+  if(!labels.length) return null;
+  const col = it => { let b = 0, bd = 1e9; cols.forEach((c, k) => { const d = Math.abs(c.cx - it.cx); if(d < bd){ bd = d; b = k; } }); return b; };
+  const rowYs = [...new Set(labels.map(l => l.y))].sort((a,b) => b - a);        // label rows, top → bottom
+  const cells = [];
+  for(const l of labels){
+    const k = rowYs.indexOf(l.y), top = l.y, bottom = k + 1 < rowYs.length ? rowYs[k+1] : -1e9;
+    const c = col(l);
+    const body = items.filter(i => i.y < top - 1 && i.y > bottom + 1 && col(i) === c && !LBL.test(i.s))
+                      .sort((a,b) => b.y - a.y || a.x - b.x);
+    const lines = [];
+    for(const it of body){
+      const last = lines[lines.length-1];
+      if(last && Math.abs(last.y - it.y) <= 2) last.t += ' ' + it.s; else lines.push({ y: it.y, t: it.s });
+    }
+    cells.push(`CELL ${l.s} | ${lines.map(x => x.t).join(' / ') || '(empty)'}`);
+  }
+  const top = items.filter(i => i.y > hy + 2).sort((a,b) => b.y - a.y || a.x - b.x);
+  const hl = [];
+  for(const it of top){ const last = hl[hl.length-1]; if(last && Math.abs(last.y - it.y) <= 2) last.t += '  ' + it.s; else hl.push({ y: it.y, t: it.s }); }
+  const title = hl.find(h => /CABIN CREW ROSTER/i.test(h.t));
+  if(!title) return null;
+  const rest = hl.filter(h => h !== title).map(h => h.t);
+  return ['ROSTER-GRID/1', 'TITLE: ' + title.t, ...rest.map((t, i) => (i === 0 ? 'PERIOD: ' : 'HEAD: ') + t), ...cells].join('\n');
 }
 
 async function handleRosterFile(evt){
@@ -15227,6 +15282,7 @@ async function handleRosterFile(evt){
 
 /* ── Parser ─────────────────────────────────────────────────── */
 function parseRosterPDF(text){
+  if(/^\s*ROSTER-GRID\/1/m.test(text)) return parseRosterGridText(text);
   // Normalise whitespace
   const lines = text.split(/\n/).map(l => l.replace(/\s{2,}/g,' ').trim()).filter(Boolean);
   const full  = lines.join('\n');
@@ -15352,6 +15408,103 @@ function parseRosterPDF(text){
   return { meta, duties };
 }
 
+/* ── Calendar-grid parser ───────────────────────────────────── */
+const GRID_LEAD_MINS = { A330: 120 };          // report → departure; every other fleet: 90
+const GRID_SBY_WINDOW = { SBY1:'04:00–11:00', SBY2:'12:00–17:00', SBY3:'17:00 onwards' };
+function gridHM(v){ return v ? v.slice(0,2) + ':' + v.slice(2) : null; }
+function gridAddMins(hhmm, add){ const [h,m] = hhmm.split(':').map(Number); const t = (h*60 + m + add) % 1440; return String(Math.floor(t/60)).padStart(2,'0') + ':' + String(t%60).padStart(2,'0'); }
+function parseGridCell(parts, pos){
+  // wrapped routes ("EBB-HRE-LUN-" / "EBB") are joined back together
+  const p = [];
+  for(const x of parts){ if(p.length && /-$/.test(p[p.length-1])) p[p.length-1] += x; else p.push(x); }
+  const first = p[0] || '';
+  if(/^\(empty\)$/i.test(first)) return { skip: true };
+  if(/^OFF$/i.test(first)) return { duty_type:'WOFF', duty_code:'OFF' };
+  if(/^RES$/i.test(first)) return { duty_type:'RES', duty_code:'RES' };
+  const lay = /^@([A-Z]{3})$/i.exec(first);
+  if(lay) return { duty_type:'DMA-LayOver', duty_code:'@' + lay[1].toUpperCase(), layover_station: lay[1].toUpperCase() };
+
+  const toks = first.split(/\s+/);
+  let position = null;
+  if(toks.length >= 3 && /^[A-Z]{2,3}$/.test(toks[0])) position = toks.shift();
+  const fleet = toks.length >= 2 ? toks.shift() : null;
+  const code  = (toks[0] || '').toUpperCase();
+  const tm = /(\d{4})-(\d{4})(\+(\d))?$/.exec(p[p.length-1] || '');
+  const out = { aircraft_type: fleet, position };
+  if(tm){ out.duty_start = gridHM(tm[1]); out.duty_end = gridHM(tm[2]); out.end_day_offset = tm[4] ? +tm[4] : 0; }
+  if(/^SBY\d?$/.test(code)){
+    out.duty_type = 'SBY'; out.duty_code = code;
+    if(out.duty_start){ out.std_local = out.duty_start; out.sta_local = out.duty_end; }
+    out.remark = GRID_SBY_WINDOW[code] ? 'Standby ' + GRID_SBY_WINDOW[code] : null;
+    return out;
+  }
+  if(/^[A-Z]{2}\d{2,4}(\/\d{1,2})?$/.test(code)){
+    out.duty_type = 'OP'; out.flight_number = code;
+    const routeParts = p.slice(1, tm ? -1 : undefined).join('');
+    const lvr = /\(LVR\)/i.test(routeParts);
+    const route = routeParts.replace(/\s*\(LVR\)/ig, '').replace(/\s+/g, '');
+    if(/^[A-Z]{3}(-[A-Z]{3})+$/.test(route)){
+      const stops = route.split('-');
+      out.route = route; out.origin = stops[0]; out.destination = stops[stops.length-1];
+      if(lvr){ out.duty_code = 'LVR'; out.layover_station = stops[stops.length-1]; }
+    } else out.warn = 'route "' + routeParts + '" not understood';
+    if(out.duty_start) out.std_local = gridAddMins(out.duty_start, GRID_LEAD_MINS[fleet] || 90);   // departure = report + lead
+    if(!out.duty_start) out.warn = (out.warn ? out.warn + '; ' : '') + 'report/release times missing';
+    return out;
+  }
+  return { duty_type:'UNK', remark: p.join(' / '), warn: 'not recognised' };
+}
+
+function parseRosterGridText(text){
+  const lines = text.split(/\n/).map(l => l.trim()).filter(Boolean);
+  const title  = (lines.find(l => l.startsWith('TITLE:')) || '').replace(/^TITLE:\s*/, '');
+  const period = (lines.find(l => l.startsWith('PERIOD:')) || '').replace(/^PERIOD:\s*/, '');
+  const head   = lines.filter(l => l.startsWith('HEAD:')).map(l => l.replace(/^HEAD:\s*/, '')).join('  ');
+  const warnings = [];
+
+  const nm = /CABIN CREW ROSTER\s*[-–]\s*(?:([A-Z]{1,3}\d{2,6})\s+)?(.+)$/i.exec(title);
+  const pm = /Roster period:\s*(\d{1,2}-\w{3}-\d{4})\s+to\s+(\d{1,2}-\w{3}-\d{4})/i.exec(period);
+  const vm = /(ver\s*[\w\/:.]+)/i.exec(period);
+  const posM = /Position:\s*([A-Z]{2,5})/i.exec(head), idM = /Staff\s*ID:\s*([A-Z0-9]+)/i.exec(head);
+  const periodFrom = pm ? parseRosterDate(pm[1]) : null, periodTo = pm ? parseRosterDate(pm[2]) : null;
+  const staffId = (idM ? idM[1] : (nm && nm[1]) || '').toUpperCase() || null;
+  const position = posM ? posM[1].toUpperCase() : null;
+  const meta = {
+    crewName: nm ? nm[2].trim() : null, crewCode: staffId, staffId, codeKind: 'staff_id',
+    crewRank: position, base: null, periodFrom, periodTo, totalEstBlockMins: null,
+    sourceFormat: 'calendar_grid', rosterVersion: vm ? vm[1].replace(/\s+/g,' ').trim() : null,
+  };
+  if(!periodFrom || !periodTo) warnings.push('The roster period was not found.');
+
+  const MON = { jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12 };
+  const duties = []; let sNo = 0;
+  for(const ln of lines){
+    const m = /^CELL\s+\w{3}\s+(\d{1,2})-([A-Za-z]{3})\s*\|\s*(.*)$/.exec(ln);
+    if(!m) continue;
+    const day = +m[1], mo = MON[m[2].toLowerCase()];
+    // year: whichever of the period's years puts the date inside the period
+    let date = null;
+    if(periodFrom && mo){
+      for(const y of [+periodFrom.slice(0,4), +periodTo.slice(0,4)]){
+        const iso = `${y}-${String(mo).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
+        if(iso >= periodFrom && iso <= periodTo){ date = iso; break; }
+      }
+    }
+    if(!date){ warnings.push(`Day ${m[1]}-${m[2]} is outside the roster period — skipped.`); continue; }
+    const c = parseGridCell(m[3].split(' / ').map(x => x.trim()).filter(Boolean), position);
+    if(c.skip) continue;
+    if(c.warn) warnings.push(`${date}: ${c.warn}${c.remark ? ' (“' + c.remark + '”)' : ''}.`);
+    if(c.position && !meta.crewRank) meta.crewRank = c.position;
+    delete c.position; delete c.warn;
+    duties.push({ s_no: ++sNo, duty_date: date, status: 'rostered', ...c });
+  }
+  if(periodFrom && periodTo){
+    const days = Math.round((Date.parse(periodTo) - Date.parse(periodFrom)) / 86400000) + 1;
+    if(duties.length < days) warnings.push(`Only ${duties.length} of ${days} days in the period were read — check the PDF.`);
+  }
+  return { meta, duties, warnings, format: 'calendar_grid' };
+}
+
 function parseRosterDate(str){
   if(!str) return null;
   // Formats: "18-Nov-2026", "18 Nov 2026", "18 Nov. 2026"
@@ -15384,14 +15537,17 @@ function showRosterPreview(parsed, filename){
       <td style="padding:5px 4px;font-size:.72rem;color:var(--color-text-muted)">${d.duty_date}</td>
       <td style="padding:5px 4px"><span class="roster-card-type ${dtl.cls}" style="font-size:.68rem">${dtl.text.replace(' ✈️','').replace(' 🏨','')}</span></td>
       <td style="padding:5px 4px;font-size:.78rem;font-weight:700;color:var(--color-text-primary)">${d.flight_number||'–'}</td>
-      <td style="padding:5px 4px;font-size:.72rem;color:var(--color-text-muted)">${[d.origin,d.destination].filter(Boolean).join('→')||'–'}</td>
-      <td style="padding:5px 4px;font-size:.72rem;color:var(--color-text-muted)">${d.block_scheduled_mins?minsToHHMM(d.block_scheduled_mins):'–'}</td>
+      <td style="padding:5px 4px;font-size:.72rem;color:var(--color-text-muted)">${d.route ? d.route : ([d.origin,d.destination].filter(Boolean).join('→')||(d.duty_code||'–'))}</td>
+      <td style="padding:5px 4px;font-size:.72rem;color:var(--color-text-muted)">${gridFmt ? (d.duty_start ? d.duty_start + '–' + d.duty_end + (d.end_day_offset ? '+' + d.end_day_offset : '') : '–') : (d.block_scheduled_mins?minsToHHMM(d.block_scheduled_mins):'–')}</td>
     </tr>`;
   }).join('');
 
-  document.getElementById('roster-preview-body').innerHTML = rosterPreviewBannerHTML(meta) +
+  const gridFmt = parsed.format === 'calendar_grid';
+  const pvWarn = (parsed.warnings && parsed.warnings.length)
+    ? `<div class="desk-warn">${parsed.warnings.slice(0,8).map(w => '⚠ ' + escHtml(w)).join('<br>')}${parsed.warnings.length > 8 ? '<br>…and ' + (parsed.warnings.length - 8) + ' more' : ''}</div>` : '';
+  document.getElementById('roster-preview-body').innerHTML = rosterPreviewBannerHTML(meta) + pvWarn +
     `<div style="font-size:.8rem;color:var(--color-text-muted);margin-bottom:12px">
-      Found <strong style="color:var(--color-text-primary)">${opCount} operating flight${opCount!==1?'s':''}</strong>
+      ${gridFmt ? '<span style="display:block;margin-bottom:4px">Calendar roster · times are local report → release</span>' : ''}Found <strong style="color:var(--color-text-primary)">${opCount} operating ${gridFmt ? 'dut' + (opCount!==1?'ies':'y') : 'flight' + (opCount!==1?'s':'')}</strong>
       and ${offCount} non-operating day${offCount!==1?'s':''}.
       ${meta.totalEstBlockMins ? `Est. block time: <strong style="color:var(--color-text-primary)">${minsToHHMM(meta.totalEstBlockMins)}</strong>.` : ''}
     </div>
@@ -15403,7 +15559,7 @@ function showRosterPreview(parsed, filename){
             <th style="padding:4px;font-size:.65rem;text-align:left;color:var(--color-text-muted)">Type</th>
             <th style="padding:4px;font-size:.65rem;text-align:left;color:var(--color-text-muted)">Flight</th>
             <th style="padding:4px;font-size:.65rem;text-align:left;color:var(--color-text-muted)">Route</th>
-            <th style="padding:4px;font-size:.65rem;text-align:left;color:var(--color-text-muted)">Est.Block</th>
+            <th style="padding:4px;font-size:.65rem;text-align:left;color:var(--color-text-muted)">${gridFmt ? 'Report–Release' : 'Est.Block'}</th>
           </tr>
         </thead>
         <tbody>${rows}</tbody>
@@ -15423,15 +15579,16 @@ function rosterPreviewBannerHTML(meta){
   const t = _rosterState.uploadFor;
   if(!t) return '';
   const name = escHtml(t.display_name);
+  const isStaffId = meta.codeKind === 'staff_id';
   const pdfCode = (meta.crewCode || '').trim().toUpperCase();
-  const have    = (t.crew_code || '').trim().toUpperCase();
+  const have    = ((isStaffId ? t.staff_number : t.crew_code) || '').trim().toUpperCase();
   const warns = [];
   if(pdfCode && have && pdfCode !== have)
-    warns.push(`This PDF is for crew code <b>${escHtml(pdfCode)}</b>, but ${name} is <b>${escHtml(have)}</b>. Check you picked the right crew member.`);
+    warns.push(`This PDF is for ${isStaffId ? 'staff ID' : 'crew code'} <b>${escHtml(pdfCode)}</b>, but ${name} is <b>${escHtml(have)}</b>. Check you picked the right crew member.`);
   if(_rosterState.deskRosters.some(r => r.period_from === meta.periodFrom && r.period_to === meta.periodTo))
     warns.push(`${name} already has a roster for this period. Importing adds a second copy — delete the old one afterwards if this replaces it.`);
   let info = '';
-  if(!have && pdfCode){
+  if(!have && pdfCode && !isStaffId){
     _rosterState.previewSetCode = pdfCode;
     info = ` ${escHtml(pdfCode)} will also be saved as their crew code.`;
   }
@@ -15484,6 +15641,8 @@ async function confirmRosterImport(){
       period_from:          meta.periodFrom,
       period_to:            meta.periodTo,
       total_est_block_mins: meta.totalEstBlockMins,
+      source_format:        meta.sourceFormat || 'arms_table',
+      roster_version:       meta.rosterVersion || null,
       source_filename:      sourceFilename,
       raw_text:             rawText,
       uploaded_by:          currentUser?.id || null,
@@ -15508,6 +15667,13 @@ async function confirmRosterImport(){
       sta_utc:              d.sta_utc       || null,
       block_scheduled_mins: d.block_scheduled_mins || null,
       remark:               d.remark        || null,
+      aircraft_type:        d.aircraft_type || null,
+      route:                d.route         || null,
+      duty_code:            d.duty_code     || null,
+      duty_start:           d.duty_start    || null,
+      duty_end:             d.duty_end      || null,
+      end_day_offset:       d.end_day_offset || 0,
+      layover_station:      d.layover_station || null,
       status:               'rostered',
     }));
     for(let i = 0; i < dutyRows.length; i += 50){
@@ -16164,7 +16330,11 @@ const _rosterDutyPayload = d => ({
   flight_number: d.flight_number||null, origin: d.origin||null, destination: d.destination||null,
   std_local: d.std_local||null, std_utc: d.std_utc||null, sta_local: d.sta_local||null, sta_utc: d.sta_utc||null,
   block_scheduled_mins: d.block_scheduled_mins||null, remark: d.remark||null,
+  aircraft_type: d.aircraft_type||null, route: d.route||null, duty_code: d.duty_code||null,
+  duty_start: d.duty_start||null, duty_end: d.duty_end||null, end_day_offset: d.end_day_offset||0,
+  layover_station: d.layover_station||null,
 });
+const _rosterMetaExtra = m => ({ source_format: m.sourceFormat || 'arms_table', roster_version: m.rosterVersion || null });
 
 // Split the pages of one PDF into one text block per crew member.
 // A page that has a "Crew Name" header starts a new roster; header-less pages
@@ -16176,7 +16346,7 @@ function rosterSplitSegments(pages){
     const lines = pg.split('\n');
     let cur = null;
     for(const ln of lines){
-      if(/Crew\s*Name\s*[:\-]/i.test(ln)){
+      if(/Crew\s*Name\s*[:\-]/i.test(ln) || /^ROSTER-GRID\/1/.test(ln)){
         cur = [ln]; segs.push(cur);
       } else if(cur){ cur.push(ln); }
       else if(segs.length){ segs[segs.length-1].push(ln); }
@@ -16270,8 +16440,8 @@ function bulkMatchItem(it, keepOwner){
   const code = _norm(it.meta.crewCode);
   if(!keepOwner){
     it.userId = null; it.how = null; it.needsConfirm = false;
-    const byCode = code && crew.find(c => _norm(c.crew_code) === code);
-    if(byCode){ it.userId = byCode.user_id; it.how = 'code'; }
+    const byCode = code && crew.find(c => it.meta.codeKind === 'staff_id' ? _norm(c.staff_number) === code : _norm(c.crew_code) === code);
+    if(byCode){ it.userId = byCode.user_id; it.how = it.meta.codeKind === 'staff_id' ? 'staff' : 'code'; }
     else {
       const nm = _norm(it.meta.crewName);
       const hits = nm ? crew.filter(c => _norm(c.display_name) === nm) : [];
@@ -16324,7 +16494,7 @@ function renderRosterBulk(){
            : 'Skipped.';
     } else if(it.userId){
       cls = 'ok';
-      line = `→ <b>${escHtml(owner?.display_name||'Crew member')}</b>${it.how==='code'?' · matched by code':it.how==='name'?' · matched by name':' · chosen by you'}`;
+      line = `→ <b>${escHtml(owner?.display_name||'Crew member')}</b>${it.how==='code'?' · matched by code':it.how==='staff'?' · matched by staff ID':it.how==='name'?' · matched by name':' · chosen by you'}`;
       if(it.action === 'revise') line += `<br>Revises the existing roster for this period (revision ${(it.existingRev||0)+1}). Differences are tracked; flown duties are not touched.`;
       if(it.overlap) { cls = 'warn'; line += `<br>⚠ Overlaps an existing roster (${escHtml(fmtRosterPeriod(it.overlap.period_from, it.overlap.period_to))}).`; }
     } else {
@@ -16375,7 +16545,7 @@ async function runRosterBulk(){
     try{
       const duties = it.duties.map(_rosterDutyPayload);
       const fileMeta = { source_filename: it.file, raw_text: it.rawText,
-                         total_est_block_mins: it.meta.totalEstBlockMins || null };
+                         total_est_block_mins: it.meta.totalEstBlockMins || null, ..._rosterMetaExtra(it.meta) };
       if(it.action === 'revise'){
         const { data, error } = await sb.rpc('roster_apply_revision', {
           p_roster_id: it.existingId, p_duties: duties, p_meta: fileMeta,
@@ -16399,7 +16569,7 @@ async function runRosterBulk(){
         // Remember the PDF's crew code when the crew member has none yet
         let note = '';
         const owner = _rosterState.deskCrewList.find(c => c.user_id === it.userId);
-        if(owner && !owner.crew_code && it.meta.crewCode){
+        if(owner && !owner.crew_code && it.meta.crewCode && it.meta.codeKind !== 'staff_id'){
           const { data: saved } = await sb.rpc('roster_set_crew_code', { p_user_id: owner.user_id, p_code: it.meta.crewCode });
           if(saved){ owner.crew_code = saved; note = ` Code ${saved} saved for them.`; }
         }

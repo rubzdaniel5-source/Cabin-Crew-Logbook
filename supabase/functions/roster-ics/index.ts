@@ -9,6 +9,7 @@ export interface DutyRow {
   origin?: string | null; destination?: string | null; std_local?: string | null; std_utc?: string | null;
   sta_local?: string | null; sta_utc?: string | null; remark?: string | null; status?: string | null;
   updated_at?: string | null;
+  duty_start?: string | null; duty_end?: string | null; end_day_offset?: number | null; route?: string | null;
 }
 
 const hm = (s?: string | null): number | null => {
@@ -22,7 +23,7 @@ const floatStamp = (ms: number) => utcStamp(ms).replace('Z', '');
 
 const TYPE_LABEL: Record<string, string> = {
   WOFF: 'Weekly off', DMA: 'Duty may be assigned', NA: 'Not available', SBY: 'Standby', TRG: 'Training',
-  GRD: 'Ground duty', SICK: 'Sick', LEAVE: 'Leave', LAYOVER: 'Layover',
+  GRD: 'Ground duty', SICK: 'Sick', LEAVE: 'Leave', LAYOVER: 'Layover', RES: 'Reserve',
 };
 
 export function esc(s: string): string {
@@ -45,7 +46,7 @@ export function dutyEvent(d: DutyRow): string[] {
   const type = (d.duty_type || '').toUpperCase();
   const route = d.origin && d.destination ? `${d.origin}–${d.destination}` : '';
   const isFlight = !!d.flight_number || type.startsWith('OP');
-  const label = isFlight ? `✈ ${[d.flight_number, route].filter(Boolean).join(' ') || 'Flight'}`
+  const label = isFlight ? `✈ ${[d.flight_number, d.route || route].filter(Boolean).join(' ') || 'Flight'}`
     : (TYPE_LABEL[type] || (type.includes('LAYOVER') ? 'Layover' : d.duty_type || 'Duty'));
   const cancelled = (d.status || '') === 'cancelled';
   const stamp = d.updated_at ? utcStamp(Date.parse(d.updated_at)) : utcStamp(Date.now());
@@ -53,7 +54,12 @@ export function dutyEvent(d: DutyRow): string[] {
 
   const sl = hm(d.std_local), su = hm(d.std_utc), al = hm(d.sta_local), au = hm(d.sta_utc);
   let hasTime = false;
-  if (sl !== null && isFlight || (sl !== null && !TYPE_LABEL[type])) {
+  const ds = hm(d.duty_start), de = hm(d.duty_end);
+  if (ds !== null && de !== null) {                  // calendar-grid roster: report → release, local (floating) time
+    hasTime = true;
+    const start = dayMs + ds * 60000, end = dayMs + (de + 1440 * (d.end_day_offset || 0)) * 60000;
+    L.push(`DTSTART:${floatStamp(start)}`, `DTEND:${floatStamp(end > start ? end : start + 3600000)}`);
+  } else if (sl !== null && isFlight || (sl !== null && !TYPE_LABEL[type])) {
     hasTime = true;
     if (su !== null) {
       const off = ((sl - su + 1440 + 720) % 1440) - 720;           // local minus UTC, in minutes
